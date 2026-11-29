@@ -1,0 +1,12 @@
+# MUESTRA EL IDENTIFICADOR DE LA VPC.
+output "vpc_id" {
+  value = aws_vpc.main.id
+}
+# MUESTRA LOS IDENTIFICADORES DE LAS SUBREDES PÚBLICAS.
+output "public_subnets" {
+  value = aws_subnet.public[*].id
+}
+# MUESTRA LOS IDENTIFICADORES DE LAS SUBREDES PRIVADAS.
+output "private_subnets" {
+  value = aws_subnet.private[*].id
+}
