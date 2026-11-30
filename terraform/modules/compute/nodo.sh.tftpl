@@ -1,0 +1,565 @@
+#!/bin/bash
+set -euo pipefail
+
+# REGISTRA LA INSTALACION DEL NODO K3S EN UN ARCHIVO DE LOGS.
+exec > >(tee /var/log/isc-k3s-install.log | logger -t isc-k3s -s 2>/dev/console) 2>&1
+
+# INSTALA LAS HERRAMIENTAS NECESARIAS PARA K3S, EFS Y ONLINE BOUTIQUE.
+dnf install -y nfs-utils gzip
+command -v curl >/dev/null
+command -v aws >/dev/null
+command -v python3 >/dev/null
+
+# DEFINE LOS DATOS FIJOS DEL DESPLIEGUE.
+REGION='${region}'
+PROYECTO='${nombre_proyecto}'
+BUCKET='${etcd_bucket}'
+
+# OBTIENE LOS DATOS DE ESTA INSTANCIA DESDE AWS IMDSV2.
+IMDS_TOKEN=$(curl -fsS --max-time 10 -X PUT \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" \
+  http://169.254.169.254/latest/api/token)
+
+imds() {
+  curl -fsS --max-time 10 \
+    -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    "http://169.254.169.254/latest/meta-data/$1"
+}
+
+AZ=$(imds placement/availability-zone)
+MI_IP=$(imds local-ipv4)
+test -n "$AZ"
+test -n "$MI_IP"
+
+# LEE LA ETIQUETA SLOT (1, 2 O 3) QUE EL GRUPO DE AUTO SCALING PUSO A ESTA INSTANCIA.
+SLOT=""
+for intento in $(seq 1 30); do
+  SLOT=$(imds tags/instance/Slot 2>/dev/null || true)
+  if [ -n "$SLOT" ]; then
+    break
+  fi
+  sleep 2
+done
+
+test -n "$SLOT"
+echo "ESTE NODO TIENE LA ETIQUETA SLOT=$SLOT EN LA ZONA $AZ."
+
+# CONFIGURA CLOUDWATCH PARA RECOPILAR LOGS Y METRICAS DEL SERVIDOR.
+# LAS METRICAS SE AGREGAN TAMBIEN POR GRUPO DE AUTO SCALING, PORQUE EL ID DE LA INSTANCIA CAMBIA AL REEMPLAZARLA.
+(
+  dnf install -y amazon-cloudwatch-agent
+
+  cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<'CWCFG'
+{
+  "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/isc-k3s-install.log", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}/instalacion" },
+          { "file_path": "/var/log/pods/*/*/*.log", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}/pods" }
+        ]
+      }
+    }
+  },
+  "metrics": {
+    "append_dimensions": {
+      "InstanceId": "$${aws:InstanceId}",
+      "AutoScalingGroupName": "$${aws:AutoScalingGroupName}"
+    },
+    "aggregation_dimensions": [["AutoScalingGroupName"]],
+    "metrics_collected": {
+      "mem": { "measurement": ["mem_used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+    }
+  }
+}
+CWCFG
+
+  /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config \
+    -m ec2 \
+    -s \
+    -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+) || echo "AVISO: CLOUDWATCH AGENT NO SE PUDO CONFIGURAR."
+
+# LISTA LAS DIRECCIONES IP Y LA HORA DE INICIO DE LOS DEMAS NODOS K3S DEL PROYECTO.
+listar_pares() {
+  aws ec2 describe-instances \
+    --region "$REGION" \
+    --filters "Name=tag:Proyecto,Values=$PROYECTO" \
+    "Name=tag:Componente,Values=k3s" \
+    "Name=instance-state-name,Values=pending,running" \
+    --query 'Reservations[].Instances[].[PrivateIpAddress,LaunchTime]' \
+    --output text | awk -v yo="$MI_IP" '$1 != yo'
+}
+
+# DEVUELVE LA IP DE UN NODO K3S QUE YA ATIENDE EN EL PUERTO 6443 DEL CLUSTER.
+par_vivo() {
+  local ip
+
+  for ip in $(listar_pares | awk '{print $1}'); do
+    if timeout 3 bash -c "echo > /dev/tcp/$ip/6443" 2>/dev/null; then
+      echo "$ip"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# INDICA SI EXISTE ALGUN NODO K3S ENCENDIDO HACE MAS DE 20 MINUTOS, ES DECIR, UN CLUSTER YA CREADO.
+hay_pares_antiguos() {
+  local ip hora ahora
+
+  ahora=$(date +%s)
+
+  while read -r ip hora; do
+    if [ -z "$hora" ]; then
+      continue
+    fi
+
+    if [ $((ahora - $(date -d "$hora" +%s))) -gt 1200 ]; then
+      return 0
+    fi
+  done < <(listar_pares)
+
+  return 1
+}
+
+# DECIDE SI ESTE NODO CREA EL CLUSTER O SE UNE A UNO EXISTENTE.
+# SOLO EL NODO CON SLOT=1 PUEDE CREAR EL CLUSTER, Y SOLO SI NO EXISTE YA UNO.
+# ASI UN NODO DE REEMPLAZO SIEMPRE SE UNE AL CLUSTER VIVO Y NUNCA CREA UNO NUEVO Y VACIO.
+MODO=unir
+
+if [ "$SLOT" = "1" ]; then
+  if par_vivo >/dev/null; then
+    echo "YA EXISTE UN CLUSTER K3S: ESTE NODO SE UNE A EL."
+  elif hay_pares_antiguos; then
+    echo "AVISO: HAY NODOS ANTIGUOS QUE NO RESPONDEN. SE ESPERA A QUE VUELVAN ANTES DE CREAR UN CLUSTER NUEVO."
+
+    for intento in $(seq 1 180); do
+      if par_vivo >/dev/null; then
+        break
+      fi
+      sleep 10
+    done
+
+    if ! par_vivo >/dev/null; then
+      echo "AVISO: NINGUN NODO RESPONDIO EN 30 MINUTOS. SE CREA UN CLUSTER NUEVO."
+      MODO=iniciar
+    fi
+  else
+    echo "NO EXISTE UN CLUSTER K3S: ESTE NODO LO CREA."
+    MODO=iniciar
+  fi
+else
+  # LOS NODOS CON SLOT 2 Y 3 SIEMPRE SE UNEN: ESPERAN A QUE HAYA UN NODO K3S DISPONIBLE.
+  for intento in $(seq 1 240); do
+    if par_vivo >/dev/null; then
+      break
+    fi
+    sleep 10
+  done
+
+  if ! par_vivo >/dev/null; then
+    echo "ERROR: NO HAY NINGUN NODO K3S DISPONIBLE PARA UNIRSE."
+    exit 1
+  fi
+fi
+
+# DEFINE LOS ARGUMENTOS DE K3S COMUNES A TODOS LOS NODOS.
+ARGS_COMUNES='--disable traefik --disable servicelb --write-kubeconfig-mode 600 --etcd-snapshot-schedule-cron "0 */12 * * *" --etcd-snapshot-retention 14'
+
+# INSTALA K3S. SI LA DESCARGA O LA UNION FALLA POR UN ERROR PASAJERO, SE REINTENTA VARIAS VECES.
+instalar_k3s() {
+  local modo="$1"
+  local intento servidor argumentos
+
+  for intento in $(seq 1 8); do
+    if [ "$modo" = "unir" ]; then
+      servidor=$(par_vivo || true)
+
+      if [ -z "$servidor" ]; then
+        echo "AVISO: NO HAY NINGUN NODO K3S DISPONIBLE (INTENTO $intento DE 8). SE REINTENTA EN 15 SEGUNDOS."
+        sleep 15
+        continue
+      fi
+
+      argumentos="server --server https://$servidor:6443"
+    else
+      argumentos="server --cluster-init"
+    fi
+
+    if curl -fsSL --retry 5 --retry-delay 5 https://get.k3s.io -o /tmp/install-k3s.sh &&
+      INSTALL_K3S_EXEC="$argumentos $ARGS_COMUNES" \
+      INSTALL_K3S_VERSION='${k3s_version}' \
+      K3S_TOKEN='${token}' sh /tmp/install-k3s.sh; then
+      return 0
+    fi
+
+    echo "AVISO: FALLO LA INSTALACION DE K3S (INTENTO $intento DE 8). SE REINTENTA EN 15 SEGUNDOS."
+    sleep 15
+  done
+
+  return 1
+}
+
+instalar_k3s "$MODO"
+
+# VERIFICA QUE EL SERVICIO K3S ESTE ACTIVO.
+systemctl is-active --quiet k3s
+
+# ESPERA QUE EL NODO SE REGISTRE EN EL CLUSTER K3S.
+for intento in $(seq 1 60); do
+  if k3s kubectl get node "$(hostname)" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+# CONFIGURA LAS ETIQUETAS DE ZONA Y REGION DEL NODO.
+k3s kubectl label node "$(hostname)" \
+  "topology.kubernetes.io/zone=$AZ" \
+  "topology.kubernetes.io/region=$REGION" \
+  --overwrite
+
+# CONFIRMA QUE LA ZONA QUEDO CONFIGURADA.
+k3s kubectl get node "$(hostname)" \
+  -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}' |
+  grep -Fx "$AZ"
+
+# ESPERA HASTA QUE LA API DE KUBERNETES ESTE DISPONIBLE.
+API_DISPONIBLE=0
+
+for intento in $(seq 1 60); do
+  if kubectl get --raw=/readyz >/dev/null 2>&1; then
+    API_DISPONIBLE=1
+    break
+  fi
+
+  sleep 5
+done
+
+if [ "$API_DISPONIBLE" -ne 1 ]; then
+  echo "ERROR: LA API DE KUBERNETES NO ESTA DISPONIBLE."
+  exit 1
+fi
+
+# RECUPERA EL MANIFIESTO COMPRIMIDO DE ONLINE BOUTIQUE.
+mkdir -p /opt/isc-online-boutique
+
+printf '%s' '${manifest_b64gzip}' |
+  base64 --decode |
+  gzip --decompress \
+  > /opt/isc-online-boutique/app.yaml
+
+# CONFIGURA LA DIRECCION DNS DE EFS PARA EL ALMACENAMIENTO DE REDIS.
+sed -i \
+  's|EFS_SERVER_PLACEHOLDER|${efs_id}.efs.${region}.amazonaws.com|g' \
+  /opt/isc-online-boutique/app.yaml
+
+# VERIFICA QUE LA CONFIGURACION DE EFS ESTE COMPLETA.
+if grep -q 'EFS_SERVER_PLACEHOLDER' /opt/isc-online-boutique/app.yaml; then
+  echo "ERROR: NO SE PUDO CONFIGURAR LA DIRECCION DE EFS."
+  exit 1
+fi
+
+# CREA EL SCRIPT DE SINCRONIZACION DE SNAPSHOTS DE ETCD HACIA S3.
+cat > /usr/local/sbin/isc-etcd-s3-sync.sh <<'SNAPSYNC'
+#!/bin/bash
+set -euo pipefail
+
+# COMPRUEBA QUE AWS CLI ESTE DISPONIBLE PARA SINCRONIZAR LOS RESPALDOS.
+command -v aws >/dev/null || {
+  echo "ERROR: AWS CLI NO ESTA DISPONIBLE." >&2
+  exit 1
+}
+
+# DEFINE EL BUCKET Y EL DIRECTORIO DE LOS SNAPSHOTS LOCALES.
+region='${region}'
+bucket='${etcd_bucket}'
+source_dir=/var/lib/rancher/k3s/server/db/snapshots
+
+# EVITA SINCRONIZAR CUANDO TODAVIA NO EXISTEN SNAPSHOTS LOCALES.
+if [ ! -d "$source_dir" ]; then
+  echo "TODAVIA NO HAY SNAPSHOTS LOCALES."
+  exit 0
+fi
+
+# SINCRONIZA LOS SNAPSHOTS CON S3 UTILIZANDO CIFRADO AES256.
+aws s3 sync \
+  "$source_dir/" \
+  "s3://$bucket/snapshots/$(hostname)/" \
+  --region "$region" \
+  --sse AES256 \
+  --only-show-errors
+SNAPSYNC
+
+chmod 700 /usr/local/sbin/isc-etcd-s3-sync.sh
+
+# CONFIGURA EL SERVICIO SYSTEMD PARA SINCRONIZAR LOS RESPALDOS.
+cat > /etc/systemd/system/isc-etcd-s3-sync.service <<'SNAPSERVICE'
+[Unit]
+Description=Sincronizar snapshots K3s etcd con S3
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/isc-etcd-s3-sync.sh
+SNAPSERVICE
+
+# PROGRAMA LA SINCRONIZACION PERIODICA DE ETCD HACIA S3.
+cat > /etc/systemd/system/isc-etcd-s3-sync.timer <<'SNAPTIMER'
+[Unit]
+Description=Sincronizacion periodica de snapshots etcd hacia S3
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+SNAPTIMER
+
+# CREA EL SCRIPT QUE QUITA DEL CLUSTER LOS NODOS CUYA INSTANCIA YA NO EXISTE.
+# SIN ESTA LIMPIEZA, UN NODO MUERTO SEGUIRIA CONTANDO COMO MIEMBRO DE ETCD Y PONDRIA EN RIESGO EL QUORUM.
+cat > /usr/local/sbin/isc-limpiar-nodos.sh <<'LIMPIEZA'
+#!/bin/bash
+set -uo pipefail
+
+# DEFINE LA REGION Y EL PROYECTO PARA BUSCAR LAS INSTANCIAS DEL CLUSTER.
+region='${region}'
+proyecto='${nombre_proyecto}'
+tls=/var/lib/rancher/k3s/server/tls/etcd
+
+# SALE SI EL CLUSTER NO RESPONDE.
+k3s kubectl get nodes >/dev/null 2>&1 || exit 0
+
+# BUSCA LOS NODOS MARCADOS COMO NO LISTOS.
+caidos=$(k3s kubectl get nodes --no-headers | awk '$2 ~ /NotReady/ {print $1}')
+
+if [ -z "$caidos" ]; then
+  exit 0
+fi
+
+# OBTIENE LOS NOMBRES DE LAS INSTANCIAS QUE TODAVIA EXISTEN. SI NO SE PUEDEN OBTENER, NO SE BORRA NADA.
+vivos=$(aws ec2 describe-instances \
+  --region "$region" \
+  --filters "Name=tag:Proyecto,Values=$proyecto" \
+  "Name=tag:Componente,Values=k3s" \
+  "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+  --query 'Reservations[].Instances[].PrivateDnsName' \
+  --output text) || exit 0
+
+if [ -z "$vivos" ]; then
+  exit 0
+fi
+
+# QUITA EL MIEMBRO DE ETCD DE UN NODO ELIMINADO, POR SI K3S NO LO HIZO SOLO.
+quitar_miembro_etcd() {
+  local nodo="$1"
+  local lista ids id
+
+  lista=$(curl -s --max-time 10 \
+    --cacert "$tls/server-ca.crt" \
+    --cert "$tls/server-client.crt" \
+    --key "$tls/server-client.key" \
+    -X POST -d '{}' \
+    https://127.0.0.1:2379/v3/cluster/member/list) || return 0
+
+  ids=$(printf '%s' "$lista" | python3 -c '
+import sys, json
+nodo = sys.argv[1]
+try:
+    datos = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for miembro in datos.get("members", []):
+    if miembro.get("name", "").startswith(nodo):
+        print(miembro["ID"])
+' "$nodo") || return 0
+
+  for id in $ids; do
+    echo "SE QUITA EL MIEMBRO DE ETCD $id DEL NODO $nodo."
+    curl -s --max-time 10 \
+      --cacert "$tls/server-ca.crt" \
+      --cert "$tls/server-client.crt" \
+      --key "$tls/server-client.key" \
+      -X POST -d "{\"ID\":\"$id\"}" \
+      https://127.0.0.1:2379/v3/cluster/member/remove >/dev/null || true
+  done
+}
+
+# BORRA CADA NODO NO LISTO QUE NO CORRESPONDE A NINGUNA INSTANCIA EXISTENTE.
+for nodo in $caidos; do
+  if ! printf '%s\n' $vivos | grep -Fxq "$nodo"; then
+    echo "SE ELIMINA DEL CLUSTER EL NODO $nodo, CUYA INSTANCIA YA NO EXISTE."
+    k3s kubectl delete node "$nodo" || true
+    quitar_miembro_etcd "$nodo"
+  fi
+done
+LIMPIEZA
+
+chmod 700 /usr/local/sbin/isc-limpiar-nodos.sh
+
+# CONFIGURA EL SERVICIO Y EL TEMPORIZADOR QUE EJECUTAN LA LIMPIEZA CADA MINUTO.
+cat > /etc/systemd/system/isc-limpiar-nodos.service <<'LIMPSERVICE'
+[Unit]
+Description=Quitar del cluster K3s los nodos cuya instancia ya no existe
+After=k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/isc-limpiar-nodos.sh
+LIMPSERVICE
+
+cat > /etc/systemd/system/isc-limpiar-nodos.timer <<'LIMPTIMER'
+[Unit]
+Description=Limpieza periodica de nodos K3s inexistentes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+LIMPTIMER
+
+# HABILITA LOS TEMPORIZADORES DE SINCRONIZACION DE ETCD Y DE LIMPIEZA DE NODOS.
+systemctl daemon-reload
+systemctl enable --now isc-etcd-s3-sync.timer
+systemctl enable --now isc-limpiar-nodos.timer
+
+# DESPLIEGA ONLINE BOUTIQUE CUANDO LOS TRES NODOS ESTAN LISTOS Y CON SU ETIQUETA DE ZONA.
+# SIN ESPERAR A LAS ZONAS, KUBERNETES CONCENTRARIA LAS REPLICAS EN LOS PRIMEROS NODOS.
+desplegar_tienda() {
+  local intento listos zonas nodos_listos zonas_listas deployment
+
+  nodos_listos=0
+
+  for intento in $(seq 1 120); do
+    listos=$(kubectl get nodes --no-headers 2>/dev/null |
+      awk '$2 == "Ready" { count++ } END { print count+0 }')
+
+    if [ "$listos" -eq 3 ]; then
+      nodos_listos=1
+      break
+    fi
+
+    sleep 10
+  done
+
+  if [ "$nodos_listos" -ne 1 ]; then
+    echo "ERROR: NO SE ENCUENTRAN LOS TRES NODOS K3S LISTOS."
+    exit 1
+  fi
+
+  zonas_listas=0
+
+  for intento in $(seq 1 60); do
+    zonas=$(kubectl get nodes \
+      -o jsonpath='{range .items[*]}{.metadata.labels.topology\.kubernetes\.io/zone}{"\n"}{end}' |
+      sed '/^$/d' | sort -u | wc -l)
+
+    if [ "$zonas" -eq 3 ]; then
+      zonas_listas=1
+      break
+    fi
+
+    sleep 5
+  done
+
+  if [ "$zonas_listas" -ne 1 ]; then
+    echo "ERROR: LOS TRES NODOS NO TIENEN ETIQUETA DE ZONA."
+    exit 1
+  fi
+
+  kubectl apply -f /opt/isc-online-boutique/app.yaml
+
+  # ESPERA A QUE LOS DESPLIEGUES DE ONLINE BOUTIQUE ESTEN DISPONIBLES.
+  kubectl get deployments -o name |
+  while IFS= read -r deployment; do
+    kubectl rollout status "$deployment" --timeout=600s
+  done
+}
+
+# DECIDE QUIEN DESPLIEGA LA TIENDA: SOLO SI TODAVIA NO EXISTE.
+# EL NODO CON SLOT=1 LA DESPLIEGA. LOS DEMAS SOLO LA DESPLIEGAN SI A LOS 15 MINUTOS SIGUE SIN EXISTIR.
+# UN NODO DE REEMPLAZO NO VUELVE A APLICARLA, PARA NO REINICIAR LAS REPLICAS QUE EL HPA YA AJUSTO.
+if kubectl get deployment frontend >/dev/null 2>&1; then
+  echo "ONLINE BOUTIQUE YA ESTA DESPLEGADA."
+elif [ "$SLOT" = "1" ]; then
+  desplegar_tienda
+else
+  for intento in $(seq 1 90); do
+    if kubectl get deployment frontend >/dev/null 2>&1; then
+      break
+    fi
+    sleep 10
+  done
+
+  if ! kubectl get deployment frontend >/dev/null 2>&1; then
+    echo "AVISO: NADIE DESPLEGO ONLINE BOUTIQUE EN 15 MINUTOS. ESTE NODO LA DESPLIEGA."
+    desplegar_tienda
+  fi
+fi
+
+# CONFIGURA EL BUCKET S3 DE LOS SNAPSHOTS DE ETCD. SOLO LO HACE EL NODO CON SLOT=1 Y AL FINAL,
+# PARA QUE UN NOMBRE DE BUCKET YA USADO EN OTRA CUENTA NO IMPIDA DESPLEGAR LA TIENDA.
+if [ "$SLOT" = "1" ]; then
+  # VERIFICA EL ACCESO A AWS UTILIZANDO EL ROL IAM DE LA INSTANCIA.
+  aws sts get-caller-identity --region "$REGION" >/dev/null
+
+  # COMPRUEBA SI EL BUCKET YA EXISTE EN LA CUENTA AWS.
+  BUCKETS=$(aws s3api list-buckets \
+    --query "Buckets[].Name" \
+    --output text \
+    --region "$REGION")
+
+  # CREA EL BUCKET S3 CUANDO NO EXISTE EN LA CUENTA.
+  if ! printf '%s\n' "$BUCKETS" | tr '\t' '\n' | grep -Fxq "$BUCKET"; then
+    if [ "$REGION" = "us-east-1" ]; then
+      aws s3api create-bucket \
+        --bucket "$BUCKET" \
+        --region "$REGION"
+    else
+      aws s3api create-bucket \
+        --bucket "$BUCKET" \
+        --region "$REGION" \
+        --create-bucket-configuration "LocationConstraint=$REGION"
+    fi
+  fi
+
+  # BLOQUEA EL ACCESO PUBLICO AL BUCKET PARA PROTEGER LOS SNAPSHOTS.
+  aws s3api put-public-access-block \
+    --bucket "$BUCKET" \
+    --region "$REGION" \
+    --public-access-block-configuration \
+    'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
+
+  # CONFIGURA EL CIFRADO AES256 PARA LOS OBJETOS ALMACENADOS EN S3.
+  aws s3api put-bucket-encryption \
+    --bucket "$BUCKET" \
+    --region "$REGION" \
+    --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+  # CONFIGURA LA ELIMINACION DE SNAPSHOTS DESPUES DE SIETE DIAS.
+  aws s3api put-bucket-lifecycle-configuration \
+    --bucket "$BUCKET" \
+    --region "$REGION" \
+    --lifecycle-configuration \
+    '{"Rules":[{"ID":"retencion-etcd","Status":"Enabled","Filter":{"Prefix":"snapshots/"},"Expiration":{"Days":7}}]}'
+fi
+
+# MUESTRA EL ESTADO FINAL DE LOS NODOS Y LOS COMPONENTES KUBERNETES.
+kubectl get nodes -o wide
+kubectl get pods -A
+kubectl get services
+
+# CONFIRMA QUE LA INICIALIZACION DEL NODO TERMINO CORRECTAMENTE.
+echo "NODO K3S (SLOT $SLOT) CONFIGURADO."
