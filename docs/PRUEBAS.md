@@ -126,6 +126,19 @@ Cada ejecución son unas 31 a 37 consultas, así que los porcentajes son órdene
 
 La alarma `fuera-de-servicio-2` no se había disparado en la ejecución 1 porque el grupo reemplazó la instancia antes de completar los dos períodos de un minuto; por eso se bajó a uno.
 
+### 2.6 Verificación final en el despliegue desde cero
+
+El 01/12/2026, con el repositorio entregable clonado y desplegado con un único `terraform apply`, se repitió la prueba sobre el Slot 2, ya con la configuración definitiva del health check (intervalo 10 s, 2 fallos, ruta `/_healthz`).
+
+| # | Nodo eliminado | Configuración del health check del ALB | Disponibilidad | Mín. targets sanos | Recuperación a 3 sanos |
+|---|---|---|---|---|---|
+| 6 | Slot 2 | Intervalo 10 s, 2 fallos, ruta `/_healthz` | 97,1 % | 2 | 309 s |
+
+De 35 consultas, 34 devolvieron HTTP 200. La única que falló fue la del segundo 34, cuando el ALB aún enviaba tráfico al nodo caído antes de retirarlo. Desde el segundo 42 la tienda respondió siempre, con 2 targets sanos, y el grupo de Auto Scaling recuperó el tercero sin intervención. El resultado coincide con la ejecución 4 (97,3 % y 308 s), así que es reproducible.
+
+La cadena de monitoreo también se comprobó de punta a punta: la terminación de la instancia disparó las alarmas y llegaron los correos de SNS.
+
+Detalle en `pruebas/resultado-final-slot2.csv`.
 ## 3. Falla de un pod
 
 ```bash
@@ -191,3 +204,4 @@ Resultado del tercer intento (83 recursos creados, 0 errores; antes se habían d
 | `terraform apply` terminó unos minutos antes de que la tienda respondiera (una de las dos veces que se vio) | 502 breve tras el apply | No reproducible siempre; documentado, comprobar HTTP 200 |
 | Health check `/` del ALB (profundo) dejaba el sitio sin targets sanos al caer un nodo | Caída total de 1 a 2 minutos (50 a 61 % de disponibilidad) | Corregido: ruta `/_healthz`, intervalo 10 s, 2 fallos (sección 2.5) |
 | `redis-cart` tiene una sola réplica | Si cae su nodo, el carrito falla 2 a 3 minutos (67,7 % en la ejecución 5) | Documentado como limitación conocida (sección 2.5) |
+| Repetición final en el despliegue desde cero | Disponibilidad 97,1 %, recuperación en 309 s, sin intervención | Verificado (sección 2.6) |
