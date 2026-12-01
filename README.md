@@ -2,7 +2,7 @@
 
 Despliegue automatizado de **Online Boutique** (e-commerce de microservicios) en AWS con **Terraform** y **K3s**, pensado para soportar picos de tráfico y la caída de una zona de disponibilidad.
 
-**Estado:** la variante de cuatro comandos se desplegó exitosamente en AWS Academy y Online Boutique respondió HTTP 200 con tres targets saludables. Esto no acredita por sí solo todas las pruebas funcionales de respaldo, recuperación y observabilidad.
+**Estado:** el repositorio se desplegó desde cero con un único `terraform apply` en AWS Academy. Online Boutique respondió HTTP 200 con tres targets saludables y se probó la falla de un nodo (97,1 % de disponibilidad; el grupo de Auto Scaling lo reemplaza solo en unos 5 minutos). Las restauraciones de respaldo (EFS y etcd) no se probaron; el detalle está en `docs/PRUEBAS.md`.
 
 ![Arquitectura](docs/arquitectura.png)
 
