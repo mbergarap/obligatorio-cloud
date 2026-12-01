@@ -36,7 +36,8 @@ Detalle y justificación en [`docs/ARQUITECTURA.md`](docs/ARQUITECTURA.md).
 
 Para una **cuenta AWS Academy limpia**, con Terraform instalado y credenciales de AWS configuradas (AWS CLI v2):
 
-```powershell
+Antes de iniciar, copiar `terraform/terraform.tfvars.example` a `terraform/terraform.tfvars` y completar `alerta_mail` y `nombre_bucket`. El nombre del bucket debe ser **único en todo S3** (se sugiere terminarlo con el ID de 12 dígitos de la cuenta). No hace falta crear buckets ni configurar SSH: no hay acceso SSH público a los nodos y se administra por SSM. Confirmar el plan antes de responder `yes` a `apply`.
+```
 cd terraform
 terraform init
 terraform validate
@@ -44,7 +45,7 @@ terraform plan
 terraform apply
 ```
 
-Antes de iniciar, copiar `terraform/terraform.tfvars.example` a `terraform/terraform.tfvars` y completar `alerta_mail` y `nombre_bucket`. El nombre del bucket debe ser **único en todo S3** (se sugiere terminarlo con el ID de 12 dígitos de la cuenta). No hace falta crear buckets ni configurar SSH: no hay acceso SSH público a los nodos y se administra por SSM. Confirmar el plan antes de responder `yes` a `apply`.
+
 
 En `apply`, Terraform crea VPC, seguridad, EC2, EFS, ALB, logs, AWS Backup, SNS y CloudWatch. Las EC2 las crean tres grupos de Auto Scaling (uno por zona) y se configuran solas con `user_data`: instalan K3s, etiquetan su zona de disponibilidad, el nodo con `Slot=1` crea el clúster y, al final, el bucket de snapshots de etcd con el rol de la instancia; los demás se unen. Online Boutique se despliega cuando los tres nodos están listos. Si un nodo muere, su grupo lanza un reemplazo que se une solo. Al final, una asociación de SSM (`aws_ssm_association.verificar_kubernetes`) espera 3 nodos `Ready`, las 2 réplicas del frontend y un HTTP 200 por el ALB. **No hay scripts que ejecutar a mano.**
 
