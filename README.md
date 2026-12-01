@@ -30,6 +30,7 @@ Detalle y justificación en [`docs/ARQUITECTURA.md`](docs/ARQUITECTURA.md).
 | [`docs/OPERACION.md`](docs/OPERACION.md) | Despliegue, configuración, variables y operación |
 | [`docs/COMPATIBILIDAD-AWS-ACADEMY.md`](docs/COMPATIBILIDAD-AWS-ACADEMY.md) | Restricciones de AWS Academy y decisiones tomadas por ellas |
 | [`docs/PRUEBAS.md`](docs/PRUEBAS.md) | Pruebas de carga y de fallas (procedimiento y registro de resultados) |
+| [`docs/USO-DE-IA.md`](docs/USO-DE-IA.md) | Herramienta de IA utilizada y contexto de uso |
 
 ## Inicio rápido
 
